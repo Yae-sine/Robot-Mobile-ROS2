@@ -5,19 +5,16 @@
 #include "VL53L0X.h"
 #include "groveLCD.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #define ARRAY_LEN 100
 #define SAMPLING_PERIOD_ms 5
 #define FIND_MOTOR_INIT_POS 0
 
 //################################################
-#define EX1 1
-#define EX2 2
-#define EX3 3
-
-#define SYNCHRO_EX EX1
-//################################################
 // PARAMETRE A MODIFIER EN FONCTION DU N° ROBOT
-#define ROS_DOMAIN_ID 11
+#define ROS_DOMAIN_ID 10
 //################################################
 
 // Modes de fonctionnement
@@ -34,7 +31,7 @@ extern DMA_HandleTypeDef hdma_usart2_tx;
 
 extern I2C_HandleTypeDef hi2c1;
 
-//###################ASSERVISSEMENT#################
+//################### ASSERVISSEMENT (PI) #################
 #define Te_L 5
 #define tau_L 40
 #define Ti_L (0.1*tau_L)
@@ -47,665 +44,554 @@ extern I2C_HandleTypeDef hi2c1;
 #define Ki_R  (Te_R/Ti_R)
 #define Kp_R  0.01
 
-int consigne_moteur_gauche = 0;
-int consigne_moteur_droit = 0;
+// PWM : 100 = repos, >100 avant, <100 arrière (période timer = 200)
+#define DUTY_STOP 100
+#define DUTY_SPAN 90            // saturation : duty dans [10 ; 190]
+
+#define CONSIGNE_MAX 1000       // même plage que le slider de l'IHM
 
 // Paramètres de détection d'obstacles
 #define IR_THRESHOLD 2000
 #define VL53_THRESHOLD 200
 
-// Paramètres caméra
-#define w_cam 260
-#define h_cam 150
+// Paramètres caméra : DOIVENT correspondre à la résolution publiée par camera_tracking (320x240)
+#define w_cam 320
+#define h_cam 240
+#define CAM_DEADZONE 40         // demi-largeur (px) de la zone "cible centrée"
+#define CAM_TIMEOUT_ms 500      // cible considérée perdue si pas de /camera/src_xy depuis 500 ms
 
-/* Definitions for defaultTask */
-osThreadId_t defaultTaskHandle;
-const osThreadAttr_t defaultTask_attributes = {
-  .name = "defaultTask",
-  .stack_size = 3000 * 4,
-  .priority = (osPriority_t) osPriorityNormal,
-};
+// Mode aléatoire (durées en nombre de périodes de 5 ms)
+#define RND_FWD_MIN   400       // 2 s
+#define RND_FWD_MAX   1000      // 5 s
+#define RND_TURN_MIN  100       // 0.5 s
+#define RND_TURN_MAX  300       // 1.5 s
+#define RND_BACK      120       // 0.6 s
 
-// Déclaration des objets synchronisants
-xSemaphoreHandle xSemaphore = NULL;
-xQueueHandle qh = NULL;
-//###############task synchro################
-xSemaphoreHandle xDataSemaphore = NULL;
-struct SensorData {
-    uint16_t vl53_distance;
-    int ir_sensors[2];
-    int motor_speeds[2];
-    uint32_t timestamp;
-} shared_sensor_data;
+// Courbe de vitesse (réponse indicielle) : 200 échantillons = 1 s
+#define CURVE_LEN 200
 
-// Variables globales pour les publishers de diagnostic
-rcl_publisher_t* g_publisherSensorData = NULL;
-rcl_publisher_t* g_publisherAnalysis = NULL;
-std_msgs__msg__String* g_sensor_data_msg = NULL;
-std_msgs__msg__String* g_analysis_msg = NULL;
-// ===================================================================
-
-//###############task synchro################
-struct AMessage
-{
-    char command;
-    int data;
-};
-
-//~~~~~~~~~~~~~~~~~~~~~~~~~ État du robot ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-enum {
+//================================================================
+// États du robot
+//================================================================
+typedef enum {
     AVANCER,
     TOURNER_GAUCHE,
     TOURNER_DROITE,
     RECULER,
     ARRET
-} etat_robot = ARRET;
+} etat_t;
 
-//~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+static const char* etat_names[] = {"AVANCE", "GAUCHE", "DROITE", "RECULE", "ARRET"};
 
-// Variables globales
-int obstacle_detected = 0;
-// coté IHM
-int obstacle_detected_avant =0;
-int obstacle_detected_arriere=0;
-/////////////
-int currentMode = MODE_MANUEL;  // Mode par défaut
-int lastMode = -1;
+//================================================================
+// Données partagées entre tâches
+//================================================================
+struct SensorData {
+    uint16_t vl53_distance;
+    int ir_sensors[2];
+    int motor_speeds[2];
+    uint32_t timestamp;
+};
 
-// Variables pour commandes ROS
-char command_received = 's';
-int speed_received = 0;
+// Écrite par robot_control_task (IR, vitesses) et sensor_data_collector_task (VL53)
+// protégée par xDataMutex
+static struct SensorData shared_sensor_data;
+static SemaphoreHandle_t xDataMutex = NULL;
 
-// Variables caméra
-float values_xy[2] = {0.0, 0.0};
+// Signal producteur -> consommateur : collector donne, analyzer prend
+static SemaphoreHandle_t xNewDataSem = NULL;
 
-// Variable de consigne globale (contrôlable via ROS)
-int consigne_globale = 500;  // Consigne par défaut
+// Bus I2C1 partagé entre le VL53L0X et l'écran LCD
+static SemaphoreHandle_t xI2CMutex = NULL;
 
-// Variable de vitesse mesurée pour publication
-int vitesse_mesuree = 0;
+// Messages à publier préparés par collector/analyzer, publiés uniquement par microros_task
+// (micro-ROS n'est pas thread-safe : un seul thread doit appeler rcl_publish)
+static SemaphoreHandle_t xPubMutex = NULL;
+static char pub_sensor_data_buf[ARRAY_LEN];
+static volatile int pub_sensor_data_pending = 0;
+static char pub_analysis_buf[ARRAY_LEN];
+static volatile int pub_analysis_pending = 0;
 
-uint16_t mes_vl53 = 0;
+//================================================================
+// Variables globales (écrites par une seule tâche, lues par les autres)
+//================================================================
+volatile int obstacle_detected_avant = 0;
+volatile int obstacle_detected_arriere = 0;
+
+volatile int currentMode = MODE_MANUEL;
+volatile etat_t etat_robot = ARRET;
+
+// Commandes ROS
+volatile char command_received = 's';
+
+// Caméra
+static float values_xy[2] = {0.0f, 0.0f};
+static volatile uint32_t last_xy_tick = 0;
+
+// Consigne globale (tr/min, contrôlable via ROS)
+volatile int consigne_globale = 500;
+
+// Vitesses mesurées
+volatile int vitesse_mesuree = 0;
+volatile int vitesse_L = 0;
+volatile int vitesse_R = 0;
+
+static int vl53_ok = 0;
 
 int Left_first_index_reached = 0;
 int Right_first_index_reached = 0;
 
+// Courbe de vitesse : armée par la commande "c" sur /command/move,
+// remplie au prochain démarrage en AVANCER, puis vidée sur UART2 par data_analyzer_task.
+// Visible aussi dans Live Expressions (tab_speed_L / tab_speed_R / tab_cde).
+int tab_speed_L[CURVE_LEN];
+int tab_speed_R[CURVE_LEN];
+int tab_cde[CURVE_LEN];
+static volatile int curve_armed = 0;
+static volatile int curve_recording = 0;
+static volatile int curve_ready = 0;
+static int curve_idx = 0;
+
 // Déclarations des fonctions
 void microros_task(void *argument);
 
+//================================================================
+// Parsing des messages
+//================================================================
 char process_command_data(const char* data) {
     if (data == NULL || strlen(data) == 0) {
         return '\0';
     }
-
     char first_char = data[0];
-
-    // Check for valid movement commands
     if (first_char == 'f' || first_char == 'b' ||
         first_char == 'l' || first_char == 'r' ||
-        first_char == 's') {
+        first_char == 's' || first_char == 'c') {
         return first_char;
     }
-
-    // Check for velocity-only command (v + number)
-    if (first_char == 'v') {
-        return '\0';  // Indicate this is a velocity-only command
-    }
-
-    return '\0';  // Unknown command
+    // 'v' + nombre : consigne seule
+    return '\0';
 }
 
-/**
- * Parse speed/velocity value from ROS message string
- * Expected format: "f500" or "v500" etc.
- * Returns the numeric value or 0 if no valid number found
- */
+// "f500" / "v500" -> 500 ; 0 si pas de nombre
 int process_vitess_data(const char* data) {
     if (data == NULL || strlen(data) <= 1) {
         return 0;
     }
-
-    // Skip the first character (command) and parse the number
     const char* number_start = data + 1;
-
-    // Convert string to integer
     int value = 0;
     int i = 0;
-
-    // Simple string to integer conversion
     while (number_start[i] >= '0' && number_start[i] <= '9') {
         value = value * 10 + (number_start[i] - '0');
         i++;
     }
-
     return value;
 }
 
-/**
- * Parse camera coordinates from ROS message string
- * Expected format: "x=130.5,y=75.2" or "130.5,75.2"
- * Fills the xy_values array with [x, y] coordinates
- */
+// "x=130.5,y=75.2" ou "130.5,75.2"
 void get_xy(const char* data, float* xy_values) {
-    if (data == NULL || xy_values == NULL) {
-        xy_values[0] = 0.0;
-        xy_values[1] = 0.0;
+    if (xy_values == NULL) {
         return;
     }
-
-    // Initialize to zero
-    xy_values[0] = 0.0;
-    xy_values[1] = 0.0;
-
-    // Try to parse format "x=value,y=value"
+    xy_values[0] = 0.0f;
+    xy_values[1] = 0.0f;
+    if (data == NULL) {
+        return;
+    }
     if (strstr(data, "x=") != NULL && strstr(data, "y=") != NULL) {
         sscanf(data, "x=%f,y=%f", &xy_values[0], &xy_values[1]);
-    }
-    // Try to parse simple format "value,value"
-    else if (strchr(data, ',') != NULL) {
+    } else if (strchr(data, ',') != NULL) {
         sscanf(data, "%f,%f", &xy_values[0], &xy_values[1]);
-    }
-    // Try to parse single value as x coordinate
-    else {
+    } else {
         sscanf(data, "%f", &xy_values[0]);
-        xy_values[1] = 0.0;
+    }
+}
+
+static int rand_range(int min, int max)
+{
+    return min + (rand() % (max - min + 1));
+}
+
+static int clamp_duty(float duty)
+{
+    if (duty > DUTY_STOP + DUTY_SPAN) return DUTY_STOP + DUTY_SPAN;
+    if (duty < DUTY_STOP - DUTY_SPAN) return DUTY_STOP - DUTY_SPAN;
+    return (int)duty;
+}
+
+// Correcteur PI avec anti-windup (intégration conditionnelle)
+static int pi_step(int consigne, int mesure, float kp, float ki, float* ui)
+{
+    int err = consigne - mesure;
+    float up = kp * err;
+    float ui_new = *ui + kp * ki * err;
+    float duty = DUTY_STOP + up + ui_new;
+    int duty_sat = clamp_duty(duty);
+    if ((float)duty_sat == duty) {
+        *ui = ui_new;   // on n'intègre que si la commande n'est pas saturée
+    }
+    return duty_sat;
+}
+
+//========================================================================
+// TÂCHE 1 : CONTRÔLE DU ROBOT (période 5 ms, priorité la plus haute)
+//========================================================================
+static void robot_control_task(void *pvParameters)
+{
+    int speedL = 0, speedR = 0;
+    float uiL = 0.0f, uiR = 0.0f;
+    int tab_ir[2];
+    uint16_t vl53 = 0xFFFF;
+    etat_t current_etat = ARRET;
+    etat_t previous_etat = ARRET;
+    int previous_mode = -1;
+    int rnd_timer = 0;
+    int rnd_escape = 0;     // 1 = manoeuvre d'évitement en cours
+    int consL = 0, consR = 0;
+
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+
+    for (;;)
+    {
+        // Période d'échantillonnage stricte (indépendante du temps de calcul)
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(SAMPLING_PERIOD_ms));
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 1);
+
+        // --- Acquisition ---
+        // quadEncoder_GetSpeedX() doit être appelée exactement une fois par période : seule cette tâche l'appelle.
+        speedL = quadEncoder_GetSpeedL();
+        speedR = quadEncoder_GetSpeedR();
+        vitesse_L = speedL;
+        vitesse_R = speedR;
+        vitesse_mesuree = (speedL + speedR) / 2;
+
+        captDistIR_Get(tab_ir);   // ADC utilisé uniquement par cette tâche
+
+        // Échange avec les autres tâches (VL53 lu par collector sur I2C)
+        if (xSemaphoreTake(xDataMutex, 0) == pdTRUE) {
+            vl53 = shared_sensor_data.vl53_distance;
+            shared_sensor_data.ir_sensors[0] = tab_ir[0];
+            shared_sensor_data.ir_sensors[1] = tab_ir[1];
+            shared_sensor_data.motor_speeds[0] = speedL;
+            shared_sensor_data.motor_speeds[1] = speedR;
+            xSemaphoreGive(xDataMutex);
+        }
+
+        int obs_av = (tab_ir[0] > IR_THRESHOLD || tab_ir[1] > IR_THRESHOLD);
+        int obs_ar = vl53_ok && (vl53 < VL53_THRESHOLD);
+        obstacle_detected_avant = obs_av;
+        obstacle_detected_arriere = obs_ar;
+
+        int mode = currentMode;
+        int consigne = consigne_globale;
+        int turn_speed = consigne / 2;
+
+        //=================== LOGIQUE SELON LE MODE ===================
+        if (mode != previous_mode) {
+            current_etat = ARRET;
+            if (mode == MODE_ALEATOIRE) {
+                srand(HAL_GetTick() ^ (tab_ir[0] << 8) ^ tab_ir[1]);
+                current_etat = AVANCER;
+                rnd_timer = rand_range(RND_FWD_MIN, RND_FWD_MAX);
+                rnd_escape = 0;
+            }
+            previous_mode = mode;
+        }
+
+        switch (mode) {
+            case MODE_MANUEL:
+                switch (command_received) {
+                    case 'f': current_etat = AVANCER; break;
+                    case 'b': current_etat = RECULER; break;
+                    case 'l': current_etat = TOURNER_GAUCHE; break;
+                    case 'r': current_etat = TOURNER_DROITE; break;
+                    case 's':
+                    default:  current_etat = ARRET; break;
+                }
+                // Sécurité : on bloque seulement le mouvement vers l'obstacle
+                // (on peut toujours tourner sur place ou s'éloigner)
+                if (current_etat == AVANCER && obs_av) current_etat = ARRET;
+                if (current_etat == RECULER && obs_ar) current_etat = ARRET;
+                break;
+
+            case MODE_ALEATOIRE:
+                if (obs_av && !rnd_escape && current_etat == AVANCER) {
+                    // Obstacle devant : recule (si possible) puis tourne d'un côté aléatoire
+                    rnd_escape = 1;
+                    if (!obs_ar) {
+                        current_etat = RECULER;
+                        rnd_timer = RND_BACK;
+                    } else {
+                        current_etat = (rand() & 1) ? TOURNER_GAUCHE : TOURNER_DROITE;
+                        rnd_timer = rand_range(RND_TURN_MIN, RND_TURN_MAX);
+                    }
+                } else if (current_etat == RECULER && obs_ar) {
+                    current_etat = (rand() & 1) ? TOURNER_GAUCHE : TOURNER_DROITE;
+                    rnd_timer = rand_range(RND_TURN_MIN, RND_TURN_MAX);
+                }
+
+                if (--rnd_timer <= 0) {
+                    if (current_etat == RECULER) {
+                        current_etat = (rand() & 1) ? TOURNER_GAUCHE : TOURNER_DROITE;
+                        rnd_timer = rand_range(RND_TURN_MIN, RND_TURN_MAX);
+                    } else if (current_etat == AVANCER) {
+                        // Changement de direction régulier, même sans obstacle
+                        current_etat = (rand() & 1) ? TOURNER_GAUCHE : TOURNER_DROITE;
+                        rnd_timer = rand_range(RND_TURN_MIN, RND_TURN_MAX);
+                    } else {
+                        current_etat = AVANCER;
+                        rnd_timer = rand_range(RND_FWD_MIN, RND_FWD_MAX);
+                        rnd_escape = 0;
+                    }
+                }
+                break;
+
+            case MODE_SUIVI_CAMERA:
+            {
+                float x;
+                taskENTER_CRITICAL();
+                x = values_xy[0];
+                float y = values_xy[1];
+                taskEXIT_CRITICAL();
+                int lost = (x == 0.0f && y == 0.0f) ||
+                           ((HAL_GetTick() - last_xy_tick) > CAM_TIMEOUT_ms);
+                turn_speed = consigne / 3;   // rotation plus douce pour limiter les oscillations
+
+                if (obs_av || lost) {
+                    current_etat = ARRET;
+                } else if (x > (w_cam / 2 + CAM_DEADZONE)) {
+                    current_etat = TOURNER_DROITE;
+                } else if (x < (w_cam / 2 - CAM_DEADZONE)) {
+                    current_etat = TOURNER_GAUCHE;
+                } else {
+                    current_etat = AVANCER;
+                }
+                break;
+            }
+        }
+
+        // Reset des intégrateurs à chaque changement d'état
+        if (current_etat != previous_etat) {
+            uiL = 0.0f;
+            uiR = 0.0f;
+            if (current_etat == AVANCER && curve_armed) {
+                curve_armed = 0;
+                curve_idx = 0;
+                curve_recording = 1;
+            }
+            previous_etat = current_etat;
+        }
+        etat_robot = current_etat;
+
+        //=================== CONSIGNES ROUES ===================
+        switch (current_etat) {
+            case AVANCER:        consL =  consigne;     consR =  consigne;     break;
+            case RECULER:        consL = -consigne / 2; consR = -consigne / 2; break;
+            case TOURNER_GAUCHE: consL = -turn_speed;   consR =  turn_speed;   break;
+            case TOURNER_DROITE: consL =  turn_speed;   consR = -turn_speed;   break;
+            case ARRET:
+            default:             consL = 0;             consR = 0;             break;
+        }
+
+        //=================== COMMANDE MOTEURS (boucle fermée) ===================
+        if (current_etat == ARRET) {
+            uiL = 0.0f;
+            uiR = 0.0f;
+            motorLeft_SetDuty(DUTY_STOP);
+            motorRight_SetDuty(DUTY_STOP);
+        } else {
+            motorLeft_SetDuty(pi_step(consL, speedL, Kp_L, Ki_L, &uiL));
+            motorRight_SetDuty(pi_step(consR, speedR, Kp_R, Ki_R, &uiR));
+        }
+
+        // Enregistrement de la réponse indicielle
+        if (curve_recording) {
+            tab_cde[curve_idx] = consL;
+            tab_speed_L[curve_idx] = speedL;
+            tab_speed_R[curve_idx] = speedR;
+            if (++curve_idx >= CURVE_LEN) {
+                curve_recording = 0;
+                curve_ready = 1;
+            }
+        }
+
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 0);
     }
 }
 
 //========================================================================
-
-#if SYNCHRO_EX == EX1
-
-int tab_speed_L[100];
-int tab_speed_R[100];
-int tab_cde[100];
-
-// Tâche unique pour le contrôle du robot - basée sur la logique testée de main.c
-static void robot_control_task(void *pvParameters)
-{
-    printf("=== ROBOT CONTROL TASK STARTED ===\n\r");
-
-    int speedL = 0;
-    int speedR = 0;
-    int errL, errR;
-    float upL, upR;
-    static float uiL = 0.0;
-    static float uiR = 0.0;
-    static int i = 0;
-    static int j = 0;
-    int tab_ir[2];
-    int runtime_counter = 0;
-    int previous_state = ARRET;
-    enum {AVANCER, TOURNER_GAUCHE, TOURNER_DROITE, RECULER, ARRET} current_etat = ARRET;
-    int consigne_locale = 500;  // Consigne locale pour la tâche
-    static int debug_counter = 0; // Pour limiter l'affichage debug
-
-    for (;;)
-    {
-        debug_counter++;
-
-        // Lecture des capteurs
-        speedL = quadEncoder_GetSpeedL();
-        speedR = quadEncoder_GetSpeedR();
-        vitesse_mesuree = (speedL + speedR) / 2;  // Moyenne pour publication ROS
-
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 1);
-        mes_vl53 = VL53L0X_readRangeContinuousMillimeters();
-
-
-        captDistIR_Get(tab_ir);
-
-        // Détection d'obstacles - logique simple et testée
-        obstacle_detected = (tab_ir[0] > IR_THRESHOLD || tab_ir[1] > IR_THRESHOLD || mes_vl53 < VL53_THRESHOLD);
-
-        // Détection obstacle pour IHM
-        obstacle_detected_avant = (tab_ir[0] > IR_THRESHOLD || tab_ir[1] > IR_THRESHOLD );
-        obstacle_detected_arriere = mes_vl53 < VL53_THRESHOLD;
-
-        //=================== LOGIQUE DE CONTRÔLE SELON LE MODE ===================
-        switch (currentMode) {
-            case MODE_MANUEL:
-                // Mode Manuel - Exécuter les commandes reçues avec protection d'obstacle
-                switch (command_received) {
-                    case 'f':
-                        current_etat = AVANCER;
-                        if (speed_received > 0) {
-                            consigne_moteur_gauche = speed_received;
-                            consigne_moteur_droit = speed_received;
-                        } else {
-                            consigne_moteur_gauche = consigne_globale;
-                            consigne_moteur_droit = consigne_globale;
-                        }
-                        break;
-                    case 'b':
-                        current_etat = RECULER;
-                        break;
-                    case 'l':
-                        current_etat = TOURNER_GAUCHE;
-                        break;
-                    case 'r':
-                        current_etat = TOURNER_DROITE;
-                        break;
-                    case 's':
-                    default:
-                        current_etat = ARRET;
-                        break;
-                }
-                break;
-
-            case MODE_ALEATOIRE:
-                // Mode Aléatoire - Logique testée et fonctionnelle du main.c original
-                runtime_counter++;
-                if (runtime_counter >= 30000) {
-                    current_etat = ARRET;
-                } else {
-                    if (tab_ir[0] > IR_THRESHOLD && tab_ir[1] > IR_THRESHOLD) {
-                        current_etat = RECULER;
-                    }
-                    else if (tab_ir[0] > IR_THRESHOLD) {
-                        current_etat = TOURNER_GAUCHE;
-                    }
-                    else if (tab_ir[1] > IR_THRESHOLD) {
-                        current_etat = TOURNER_DROITE;
-                    }
-                    else if (mes_vl53 < VL53_THRESHOLD && current_etat == RECULER) {
-                        current_etat = AVANCER;
-                    }
-                    else if (current_etat == TOURNER_GAUCHE || current_etat == TOURNER_DROITE) {
-                        if (tab_ir[0] <= IR_THRESHOLD && tab_ir[1] <= IR_THRESHOLD) {
-                            current_etat = AVANCER;
-                        }
-                    }
-                    else if (current_etat != RECULER) {
-                        current_etat = AVANCER;  // État par défaut
-                    }
-                }
-                consigne_moteur_gauche = consigne_globale;
-                consigne_moteur_droit = consigne_globale;
-                break;
-
-            case MODE_SUIVI_CAMERA:
-                printf("Je suis dans le mode camera");
-                // Mode Suivi Caméra
-                if (obstacle_detected) {
-                    current_etat = ARRET; // Arrêt si obstacle
-                } else if (values_xy[0] == 0.0 && values_xy[1] == 0.0) {
-                    current_etat = ARRET; // Pas de cible détectée
-                } else if (values_xy[0] > (w_cam /2 - 40) && values_xy[0] < (w_cam /2 + 40)) {
-                    current_etat = AVANCER; // Cible au centre, avancer
-                    consigne_moteur_gauche = consigne_globale;
-                    consigne_moteur_droit = consigne_globale;
-                } else if (values_xy[0] > w_cam /2 +40) {
-                    current_etat = TOURNER_DROITE; // Cible à droite
-                } else {
-                    current_etat = TOURNER_GAUCHE; // Cible à gauche
-                }
-                break;
-        }
-
-        // Debug périodique (toutes les 2 secondes environ)
-        if (debug_counter % 400 == 0) {
-            printf("*** ROBOT STATE: Mode=%d, Etat=%d, ConsigneG=%d, ConsigneD=%d, VitesseL=%d, VitesseR=%d ***\n\r",
-                   currentMode, current_etat, consigne_moteur_gauche, consigne_moteur_droit, speedL, speedR);
-        }
-
-        // Reset de l'intégrateur si changement d'état
-        if (current_etat != previous_state) {
-            uiL = 0.0;
-            uiR = 0.0;
-            previous_state = current_etat;
-            printf("*** CHANGEMENT ETAT: %d ***\n\r", current_etat);
-        }
-
-        // Commandes moteur selon l'état - LOGIQUE TESTÉE ET FONCTIONNELLE
-        switch (current_etat) {
-            case AVANCER:
-                // Mode manuel : vérifier obstacle pendant l'avancée
-                if (currentMode == MODE_MANUEL && obstacle_detected) {
-                    // Obstacle détecté en mode manuel, arrêter les moteurs
-                    uiL = 0.0;
-                    uiR = 0.0;
-                    motorLeft_SetDuty(100);
-                    motorRight_SetDuty(100);
-                } else {
-                    // Pas d'obstacle ou mode automatique, avancer normalement avec asservissement séparé
-                    errL = consigne_moteur_gauche - speedL;
-                    errR = consigne_moteur_droit - speedR;
-
-                    upL = Kp_L * errL;
-                    upR = Kp_R * errR;
-
-                    uiL = uiL + Kp_L * Ki_L * errL;
-                    uiR = uiR + Kp_R * Ki_R * errR;
-
-                    motorLeft_SetDuty(upL + uiL + 100);
-                    motorRight_SetDuty(upR + uiR + 100);
-
-                    if (i<100){
-                        tab_speed_L[i] = speedL;
-                        i++;
-                    }
-                    if (j<100){
-                        tab_speed_R[j] = speedR;
-                        j++;
-                    }
-                }
-                break;
-
-            case TOURNER_GAUCHE:
-                if (currentMode == MODE_MANUEL && obstacle_detected) {
-                    // Obstacle détecté en mode manuel, arrêter les moteurs
-                    motorLeft_SetDuty(100);
-                    motorRight_SetDuty(100);
-                } else {
-                    // Tourner à gauche : moteur droit plus rapide
-                    motorLeft_SetDuty(100);
-                    motorRight_SetDuty(130);
-                }
-                break;
-
-            case TOURNER_DROITE:
-                if (currentMode == MODE_MANUEL && obstacle_detected) {
-                    // Obstacle détecté en mode manuel, arrêter les moteurs
-                    motorLeft_SetDuty(100);
-                    motorRight_SetDuty(100);
-                } else {
-                    // Tourner à droite : moteur gauche plus rapide
-                    motorLeft_SetDuty(130);
-                    motorRight_SetDuty(100);
-                }
-                break;
-
-            case RECULER:
-                if (currentMode == MODE_MANUEL && obstacle_detected || currentMode == MODE_ALEATOIRE && mes_vl53<VL53_THRESHOLD) {
-                    // Obstacle détecté en mode manuel, arrêter les moteurs
-                    motorLeft_SetDuty(100);
-                    motorRight_SetDuty(100);
-                } else {
-                    // Reculer
-                    motorLeft_SetDuty(80);
-                    motorRight_SetDuty(80);
-                }
-                break;
-
-            case ARRET:
-            default:
-                // Arrêt complet
-                uiL = 0.0;
-                uiR = 0.0;
-                motorLeft_SetDuty(100);
-                motorRight_SetDuty(100);
-                break;
-        }
-
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 0);
-        vTaskDelay(SAMPLING_PERIOD_ms);
-    }
-}
-
+// TÂCHE 2 : AFFICHAGE LCD
+//========================================================================
 static void displayTask(void *pvParameters)
 {
+    int lastMode = -1;
+    etat_t lastEtat = (etat_t)-1;
 
-    // Initialisation LCD
-    groveLCD_begin(16,2,0);
+    xSemaphoreTake(xI2CMutex, portMAX_DELAY);
+    groveLCD_begin(16, 2, 0);
     HAL_Delay(100);
     groveLCD_display();
-    groveLCD_setCursor(0,0);
+    groveLCD_setCursor(0, 0);
     groveLCD_term_printf("Robot Ready");
+    xSemaphoreGive(xI2CMutex);
 
-    for(;;) {
-        if (currentMode != lastMode) {
-            groveLCD_display();
-            groveLCD_setCursor(0,0);
-            groveLCD_term_printf("                "); // Clear line
-            groveLCD_setCursor(0,0);
-
-            switch (currentMode) {
-                case MODE_MANUEL:
-                    groveLCD_term_printf("Mode Manuel");
-                    break;
-                case MODE_ALEATOIRE:
-                    groveLCD_term_printf("Mode Aleatoire");
-                    break;
-                case MODE_SUIVI_CAMERA:
-                    groveLCD_term_printf("Mode Suivi");
-                    break;
-                default:
-                    groveLCD_term_printf("Mode: ERROR");
-                    break;
+    for (;;) {
+        int mode = currentMode;
+        etat_t etat = etat_robot;
+        if (mode != lastMode || etat != lastEtat) {
+            xSemaphoreTake(xI2CMutex, portMAX_DELAY);
+            if (mode != lastMode) {
+                groveLCD_setCursor(0, 0);
+                groveLCD_term_printf("                ");
+                groveLCD_setCursor(0, 0);
+                switch (mode) {
+                    case MODE_MANUEL:       groveLCD_term_printf("Mode Manuel");    break;
+                    case MODE_ALEATOIRE:    groveLCD_term_printf("Mode Aleatoire"); break;
+                    case MODE_SUIVI_CAMERA: groveLCD_term_printf("Mode Tracking");  break;
+                    default:                groveLCD_term_printf("Mode: ERROR");    break;
+                }
             }
-            lastMode = currentMode;
+            groveLCD_setCursor(0, 1);
+            groveLCD_term_printf("                ");
+            groveLCD_setCursor(0, 1);
+            groveLCD_term_printf("Etat: %s", etat_names[etat]);
+            xSemaphoreGive(xI2CMutex);
+            lastMode = mode;
+            lastEtat = etat;
         }
-        vTaskDelay(500);
+        vTaskDelay(pdMS_TO_TICKS(200));
     }
 }
 
-//###############task synchro################
-//COLLECTEUR DE DONNÉES CAPTEURS (Producer) - MODIFIÉ POUR IHM
+//========================================================================
+// TÂCHE 3 : COLLECTEUR DE DONNÉES CAPTEURS (producteur, 50 ms)
+//   - lit le VL53L0X (I2C partagé avec le LCD -> xI2CMutex)
+//   - met à jour shared_sensor_data (xDataMutex)
+//   - prépare le message /diagnostic/sensor_data (xPubMutex)
+//   - signale l'analyseur (xNewDataSem)
+//========================================================================
 static void sensor_data_collector_task(void *pvParameters)
 {
-    printf("=== SENSOR DATA COLLECTOR TASK STARTED SUCCESSFULLY ===\n\r");
-
-    // Attendre un peu pour que micro-ROS soit prêt
-    vTaskDelay(2000);
-    printf("=== SENSOR COLLECTOR: Début de la boucle principale ===\n\r");
+    struct SensorData snapshot;
+    uint32_t cycle = 0;
+    TickType_t xLastWakeTime = xTaskGetTickCount();
 
     for (;;)
     {
-        printf("SENSOR COLLECTOR: Lecture capteurs...\n\r");
+        vTaskDelayUntil(&xLastWakeTime, pdMS_TO_TICKS(50));
 
-        // Collecte des données des capteurs
-        int tab_ir[2];
-        captDistIR_Get(tab_ir);
-        uint16_t current_vl53;
-
-        if(xSemaphoreTake(xDataSemaphore, portMAX_DELAY)==pdTRUE)
-        {
-        	current_vl53 = mes_vl53;
-        	xSemaphoreGive(xDataSemaphore);
-
+        uint16_t vl53 = 0xFFFF;
+        if (vl53_ok) {
+            xSemaphoreTake(xI2CMutex, portMAX_DELAY);
+            vl53 = VL53L0X_readRangeContinuousMillimeters();
+            xSemaphoreGive(xI2CMutex);
         }
 
-        // Préparation des données à partager
-        struct SensorData temp_data;
-        temp_data.vl53_distance = current_vl53;
-        temp_data.ir_sensors[0] = tab_ir[0];
-        temp_data.ir_sensors[1] = tab_ir[1];
-        temp_data.motor_speeds[0] = quadEncoder_GetSpeedL();
-        temp_data.motor_speeds[1] = quadEncoder_GetSpeedR();
-        temp_data.timestamp = HAL_GetTick();
+        xSemaphoreTake(xDataMutex, portMAX_DELAY);
+        shared_sensor_data.vl53_distance = vl53;
+        shared_sensor_data.timestamp = HAL_GetTick();
+        snapshot = shared_sensor_data;
+        xSemaphoreGive(xDataMutex);
 
-        printf("COLLECTOR: VL53=%d, IR=[%d,%d], Motors=[%d,%d]\n\r",
-               temp_data.vl53_distance,
-               temp_data.ir_sensors[0], temp_data.ir_sensors[1],
-               temp_data.motor_speeds[0], temp_data.motor_speeds[1]);
+        // Signale à l'analyseur qu'une nouvelle donnée est disponible
+        xSemaphoreGive(xNewDataSem);
 
-        if (xSemaphoreTake(xDataSemaphore, portMAX_DELAY) == pdTRUE)
-        {
-            shared_sensor_data = temp_data;
-
-            // Publier vers IHM seulement si micro-ROS est prêt
-            if (g_publisherSensorData != NULL && g_sensor_data_msg != NULL) {
-                sprintf(g_sensor_data_msg->data.data,
-                        "vl53=%d,ir_left=%d,ir_right=%d,motor_left=%d,motor_right=%d,timestamp=%lu",
-                        temp_data.vl53_distance,
-                        temp_data.ir_sensors[0],
-                        temp_data.ir_sensors[1],
-                        temp_data.motor_speeds[0],
-                        temp_data.motor_speeds[1],
-                        temp_data.timestamp);
-                g_sensor_data_msg->data.size = strlen(g_sensor_data_msg->data.data);
-                rcl_publish(g_publisherSensorData, g_sensor_data_msg, NULL);
-                printf("COLLECTOR: Message publié vers ROS\n\r");
-            } else {
-                printf("COLLECTOR: Publishers pas encore prêts\n\r");
-            }
-
-            xSemaphoreGive(xDataSemaphore);
-        } else {
-            printf("COLLECTOR: ERREUR - Impossible de prendre le sémaphore\n\r");
+        // Publication diagnostic à 5 Hz (le lien série micro-ROS à 115200 bauds est limité)
+        if (++cycle % 4 == 0) {
+            xSemaphoreTake(xPubMutex, portMAX_DELAY);
+            snprintf(pub_sensor_data_buf, ARRAY_LEN,
+                     "vl53=%d,ir_left=%d,ir_right=%d,motor_left=%d,motor_right=%d,timestamp=%lu",
+                     snapshot.vl53_distance,
+                     snapshot.ir_sensors[0], snapshot.ir_sensors[1],
+                     snapshot.motor_speeds[0], snapshot.motor_speeds[1],
+                     (unsigned long)snapshot.timestamp);
+            pub_sensor_data_pending = 1;
+            xSemaphoreGive(xPubMutex);
         }
-
-        vTaskDelay(50);
     }
 }
 
-//ANALYSEUR DE DONNÉES (Consumer) - MODIFIÉ POUR IHM
+//========================================================================
+// TÂCHE 4 : ANALYSEUR DE DONNÉES (consommateur)
+//   attend xNewDataSem, analyse toutes les 2 s, envoie les alertes
+//========================================================================
+static void post_analysis(const char* fmt, int value)
+{
+    xSemaphoreTake(xPubMutex, portMAX_DELAY);
+    snprintf(pub_analysis_buf, ARRAY_LEN, fmt, value);
+    pub_analysis_pending = 1;
+    xSemaphoreGive(xPubMutex);
+    printf("ANALYZER: ");
+    printf(fmt, value);
+    printf("\n\r");
+}
+
 static void data_analyzer_task(void *pvParameters)
 {
-    printf("=== DATA ANALYZER TASK STARTED SUCCESSFULLY ===\n\r");
-
-    // Attendre un peu pour que micro-ROS soit prêt
-    vTaskDelay(3000);
-    printf("=== ANALYZER: Début de la boucle principale ===\n\r");
-
     struct SensorData local_data;
     uint32_t analysis_counter = 0;
 
     for (;;)
     {
-        printf("ANALYZER: Cycle %lu\n\r", analysis_counter);
-
-        if (xSemaphoreTake(xDataSemaphore, portMAX_DELAY) == pdTRUE)
-        {
-            local_data = shared_sensor_data;
-            xSemaphoreGive(xDataSemaphore);
-            printf("ANALYZER: Données récupérées avec succès\n\r");
-        } else {
-            printf("ANALYZER: ERREUR - Impossible de prendre le sémaphore\n\r");
+        // Synchronisation : bloqué jusqu'à ce que le collecteur produise une donnée
+        if (xSemaphoreTake(xNewDataSem, pdMS_TO_TICKS(1000)) != pdTRUE) {
+            post_analysis("WARNING - Données anciennes (%d ms)", 1000);
+            continue;
         }
 
-        analysis_counter++;
+        xSemaphoreTake(xDataMutex, portMAX_DELAY);
+        local_data = shared_sensor_data;
+        xSemaphoreGive(xDataMutex);
 
-        if (analysis_counter % 20 == 0) // toutes les 2s
-        {
-            printf("=== ANALYSIS #%lu ===\n\r", analysis_counter/20);
-
-            // Analyse de la distance
-            if (local_data.vl53_distance < 100) {
-                printf("ANALYZER: OBSTACLE TRÈS PROCHE! Distance=%d mm\n\r", local_data.vl53_distance);
-
-                if (g_publisherAnalysis != NULL && g_analysis_msg != NULL) {
-                    sprintf(g_analysis_msg->data.data, "OBSTACLE TRÈS PROCHE! Distance=%d mm", local_data.vl53_distance);
-                    g_analysis_msg->data.size = strlen(g_analysis_msg->data.data);
-                    rcl_publish(g_publisherAnalysis, g_analysis_msg, NULL);
-                }
-
-            } else if (local_data.vl53_distance < 200) {
-                printf("ANALYZER: Obstacle détecté à %d mm\n\r", local_data.vl53_distance);
-
-                if (g_publisherAnalysis != NULL && g_analysis_msg != NULL) {
-                    sprintf(g_analysis_msg->data.data, "Obstacle détecté à %d mm", local_data.vl53_distance);
-                    g_analysis_msg->data.size = strlen(g_analysis_msg->data.data);
-                    rcl_publish(g_publisherAnalysis, g_analysis_msg, NULL);
-                }
+        // Courbe de vitesse prête : envoi CSV sur UART2 (tâche basse priorité)
+        if (curve_ready) {
+            printf("CURVE_BEGIN (Te=%d ms) i,consigne,speedL,speedR\n\r", SAMPLING_PERIOD_ms);
+            for (int i = 0; i < CURVE_LEN; i++) {
+                printf("CURVE,%d,%d,%d,%d\n\r", i, tab_cde[i], tab_speed_L[i], tab_speed_R[i]);
             }
+            printf("CURVE_END\n\r");
+            curve_ready = 0;
+        }
 
-            // Analyse des capteurs IR
-            int ir_max = (local_data.ir_sensors[0] > local_data.ir_sensors[1]) ?
-                         local_data.ir_sensors[0] : local_data.ir_sensors[1];
-            if (ir_max > IR_THRESHOLD) {
-                printf("ANALYZER: Capteur IR actif - Valeur max: %d\n\r", ir_max);
+        if (++analysis_counter % 40 != 0) {   // 40 x 50 ms = 2 s
+            continue;
+        }
 
-                if (g_publisherAnalysis != NULL && g_analysis_msg != NULL) {
-                    sprintf(g_analysis_msg->data.data, "Capteur IR actif - Valeur max: %d", ir_max);
-                    g_analysis_msg->data.size = strlen(g_analysis_msg->data.data);
-                    rcl_publish(g_publisherAnalysis, g_analysis_msg, NULL);
-                }
-            }
+        printf("STATE: mode=%d etat=%s consigne=%d vL=%d vR=%d vl53=%d ir=[%d,%d] heap=%u\n\r",
+               currentMode, etat_names[etat_robot], consigne_globale,
+               local_data.motor_speeds[0], local_data.motor_speeds[1],
+               local_data.vl53_distance, local_data.ir_sensors[0], local_data.ir_sensors[1],
+               (unsigned)xPortGetFreeHeapSize());
 
-            // Analyse des vitesses moteurs
+        if (vl53_ok && local_data.vl53_distance < 100) {
+            post_analysis("OBSTACLE TRÈS PROCHE! Distance=%d mm", local_data.vl53_distance);
+        } else if (vl53_ok && local_data.vl53_distance < VL53_THRESHOLD) {
+            post_analysis("Obstacle détecté à %d mm", local_data.vl53_distance);
+        }
+
+        int ir_max = (local_data.ir_sensors[0] > local_data.ir_sensors[1]) ?
+                     local_data.ir_sensors[0] : local_data.ir_sensors[1];
+        if (ir_max > IR_THRESHOLD) {
+            post_analysis("Capteur IR actif - Valeur max: %d", ir_max);
+        }
+
+        // Écart de vitesse anormal uniquement en ligne droite
+        if (etat_robot == AVANCER || etat_robot == RECULER) {
             int speed_diff = abs(local_data.motor_speeds[0] - local_data.motor_speeds[1]);
             if (speed_diff > 50) {
-                printf("ANALYZER: Différence vitesse moteurs importante: %d\n\r", speed_diff);
-
-                if (g_publisherAnalysis != NULL && g_analysis_msg != NULL) {
-                    sprintf(g_analysis_msg->data.data, "Différence vitesse moteurs importante: %d", speed_diff);
-                    g_analysis_msg->data.size = strlen(g_analysis_msg->data.data);
-                    rcl_publish(g_publisherAnalysis, g_analysis_msg, NULL);
-                }
-            }
-
-            // Analyse temporelle
-            uint32_t data_age = HAL_GetTick() - local_data.timestamp;
-            if (data_age > 1000) {
-                printf("ANALYZER: WARNING - Données anciennes (%lu ms)\n\r", data_age);
-
-                if (g_publisherAnalysis != NULL && g_analysis_msg != NULL) {
-                    sprintf(g_analysis_msg->data.data, "WARNING - Données anciennes (%lu ms)", data_age);
-                    g_analysis_msg->data.size = strlen(g_analysis_msg->data.data);
-                    rcl_publish(g_publisherAnalysis, g_analysis_msg, NULL);
-                }
+                post_analysis("Différence vitesse moteurs importante: %d", speed_diff);
             }
         }
 
-        vTaskDelay(100);
+        uint32_t data_age = HAL_GetTick() - local_data.timestamp;
+        if (data_age > 1000) {
+            post_analysis("WARNING - Données anciennes (%d ms)", (int)data_age);
+        }
     }
 }
-
-//###############task synchro################
-
-//========================================================
-#elif SYNCHRO_EX == EX2
-
-static void task_C( void *pvParameters )
-{
-    for (;;)
-    {
-        printf("TASK C \n\r");
-        xSemaphoreTake( xSemaphore, portMAX_DELAY );
-    }
-}
-
-static void task_D( void *pvParameters )
-{
-    for (;;)
-    {
-        printf("TASK D \n\r");
-        xSemaphoreGive( xSemaphore );
-    }
-}
-
-//========================================================
-#elif SYNCHRO_EX == EX3
-
-static void task_E( void *pvParameters )
-{
-    struct AMessage pxMessage;
-    pxMessage.command='a';
-    pxMessage.data=10;
-    vTaskDelay(1000);
-
-    for (;;)
-    {
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 1);
-        printf("TASK E \r\n");
-        xQueueSend( qh, ( void * ) &pxMessage, portMAX_DELAY );
-        xSemaphoreTake( xSemaphore, portMAX_DELAY );
-
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_4, 0);
-        vTaskDelay(SAMPLING_PERIOD_ms);
-    }
-}
-
-static void task_F(void *pvParameters)
-{
-    struct AMessage pxRxedMessage;
-
-    for (;;)
-    {
-        xQueueReceive( qh, &( pxRxedMessage ), portMAX_DELAY );
-        printf("TASK F \r\n");
-        xSemaphoreGive( xSemaphore );
-    }
-}
-#endif
 
 //=========================================================================
 int main(void)
 {
-    int ret=0;
-
     HAL_Init();
     SystemClock_Config();
     MX_GPIO_Init();
@@ -720,156 +606,76 @@ int main(void)
 
     HAL_Delay(500);
 
-    // Affichage via UART2 sur Terminal série
-    printf("=== Robot STM32 avec micro-ROS ===\n\r");
+    // Affichage via UART2 sur Terminal série (115200 bauds, /dev/ttyACM0)
+    printf("=== Robot STM32 avec micro-ROS (ROS_DOMAIN_ID=%d) ===\n\r", ROS_DOMAIN_ID);
 
     VL53L0X_init();
-
-    ret = VL53L0X_validateInterface();
-    if(ret == 0) {
+    if (VL53L0X_validateInterface() == 0) {
+        vl53_ok = 1;
         printf("VL53L0X OK\n\r");
     } else {
-        printf("!! PROBLEME VL53L0X !!\n\r");
+        vl53_ok = 0;
+        printf("!! PROBLEME VL53L0X : capteur arriere ignore !!\n\r");
     }
     VL53L0X_startContinuous(0);
-
     HAL_Delay(50);
 
 #if FIND_MOTOR_INIT_POS
-    int16_t speed=0;
-    // RECHERCHE DE LA POSITION INITIALE
     printf("Initialisation encodeurs...\n\r");
     Left_first_index_reached = 0;
-    while( Left_first_index_reached != 1 ) {
+    while (Left_first_index_reached != 1) {
         motorLeft_SetDuty(130);
         HAL_Delay(SAMPLING_PERIOD_ms);
-        speed = quadEncoder_GetSpeedL();
+        quadEncoder_GetSpeedL();
     }
-
     Right_first_index_reached = 0;
-    while( Right_first_index_reached != 1 ) {
+    while (Right_first_index_reached != 1) {
         motorRight_SetDuty(130);
         HAL_Delay(SAMPLING_PERIOD_ms);
-        speed = quadEncoder_GetSpeedR();
+        quadEncoder_GetSpeedR();
     }
-
-    motorLeft_SetDuty(100);
-    motorRight_SetDuty(100);
+    motorLeft_SetDuty(DUTY_STOP);
+    motorRight_SetDuty(DUTY_STOP);
     HAL_Delay(200);
     printf("Encodeurs initialisés\n\r");
 #endif
 
-    // ============ INITIALISATION FREERTOS ============
     osKernelInitialize();
-    printf("Kernel FreeRTOS initialisé\n\r");
 
-    // ============ CRÉATION DES OBJETS DE SYNCHRONISATION D'ABORD ============
-    printf("Création des objets de synchronisation...\n\r");
+    // ============ OBJETS DE SYNCHRONISATION ============
+    xDataMutex  = xSemaphoreCreateMutex();
+    xI2CMutex   = xSemaphoreCreateMutex();
+    xPubMutex   = xSemaphoreCreateMutex();
+    xNewDataSem = xSemaphoreCreateBinary();
+    if (!xDataMutex || !xI2CMutex || !xPubMutex || !xNewDataSem) {
+        printf("ERREUR: creation des objets de synchronisation\n\r");
+        while (1);
+    }
+    shared_sensor_data.vl53_distance = 0xFFFF;
 
-    // Sémaphore pour les autres exercices
-    vSemaphoreCreateBinary(xSemaphore);
-    if (xSemaphore != NULL) {
-        printf("xSemaphore créé avec succès\n\r");
-        xSemaphoreTake( xSemaphore, portMAX_DELAY );
-    } else {
-        printf("ERREUR: Impossible de créer xSemaphore\n\r");
+    printf("Heap libre avant creation des taches: %u bytes\n\r", (unsigned)xPortGetFreeHeapSize());
+
+    // ============ CRÉATION DES TÂCHES (stack en mots de 4 octets) ============
+    int failed = 0;
+    if (xTaskCreate(robot_control_task,         "robot_control",    512,  NULL, 28, NULL) != pdPASS) failed++;
+    if (xTaskCreate(sensor_data_collector_task, "sensor_collector", 512,  NULL, 27, NULL) != pdPASS) failed++;
+    if (xTaskCreate(microros_task,              "microros_task",    2500, NULL, 25, NULL) != pdPASS) failed++;
+    if (xTaskCreate(data_analyzer_task,         "data_analyzer",    512,  NULL, 24, NULL) != pdPASS) failed++;
+    if (xTaskCreate(displayTask,                "display_task",     384,  NULL, 23, NULL) != pdPASS) failed++;
+    if (failed) {
+        printf("ERREUR: %d tache(s) non creee(s) (augmenter configTOTAL_HEAP_SIZE)\n\r", failed);
     }
 
-    // Queue pour les autres exercices
-    qh = xQueueCreate( 1, sizeof(struct AMessage ) );
-    if (qh != NULL) {
-        printf("Queue créée avec succès\n\r");
-    } else {
-        printf("ERREUR: Impossible de créer la queue\n\r");
-    }
-
-#if SYNCHRO_EX == EX1
-    // Sémaphore pour la synchronisation des données capteurs
-    vSemaphoreCreateBinary(xDataSemaphore);
-    if (xDataSemaphore != NULL) {
-        printf("xDataSemaphore créé avec succès\n\r");
-        xSemaphoreGive(xDataSemaphore);
-    } else {
-        printf("ERREUR: Impossible de créer xDataSemaphore\n\r");
-        while(1); // Arrêt en cas d'erreur critique
-    }
-#endif
-
-    // ============ VÉRIFICATION MÉMOIRE ============
-    size_t free_heap = xPortGetFreeHeapSize();
-    printf("Mémoire heap libre avant création des tâches: %d bytes\n\r", (int)free_heap);
-
-    if (free_heap < 2000) {
-        printf("ATTENTION: Mémoire heap faible! Risque d'échec de création des tâches\n\r");
-    }
-
-    // ============ CRÉATION DES TÂCHES ============
-    printf("Création des tâches...\n\r");
-
-#if SYNCHRO_EX == EX1
-    // Tâche micro-ROS
-    BaseType_t result = xTaskCreate( microros_task, "microros_task", 2000, NULL, 24, NULL );
-    if (result == pdPASS) {
-        printf("✓ microros_task créée\n\r");
-    } else {
-        printf("✗ ERREUR: Impossible de créer microros_task\n\r");
-    }
-
-    // Tâche contrôle robot
-    result = xTaskCreate( robot_control_task, "robot_control", 384, NULL, 28, NULL );
-    if (result == pdPASS) {
-        printf("✓ robot_control_task créée\n\r");
-    } else {
-        printf("✗ ERREUR: Impossible de créer robot_control_task\n\r");
-    }
-
-    // Tâche affichage
-    result = xTaskCreate( displayTask, "display_task", 128, NULL, 24, NULL );
-    if (result == pdPASS) {
-        printf("✓ display_task créée\n\r");
-    } else {
-        printf("✗ ERREUR: Impossible de créer display_task\n\r");
-    }
-
-    // Tâche collecteur de données capteurs
-    result = xTaskCreate( sensor_data_collector_task, "sensor_collector", 384, NULL, 27, NULL );
-    if (result == pdPASS) {
-        printf("✓ sensor_data_collector_task créée\n\r");
-    } else {
-        printf("✗ ERREUR: Impossible de créer sensor_data_collector_task\n\r");
-    }
-
-    // Tâche analyseur de données
-    result = xTaskCreate( data_analyzer_task, "data_analyzer", 384, NULL, 26, NULL );
-    if (result == pdPASS) {
-        printf("✓ data_analyzer_task créée\n\r");
-    } else {
-        printf("✗ ERREUR: Impossible de créer data_analyzer_task\n\r");
-    }
-
-#elif SYNCHRO_EX == EX2
-    xTaskCreate( task_C, "task C", 128, NULL, 28, NULL );
-    xTaskCreate( task_D, "task D", 128, NULL, 27, NULL );
-
-#elif SYNCHRO_EX == EX3
-    xTaskCreate( task_E, "task E", 128, NULL, 30, NULL );
-    xTaskCreate( task_F, "task F", 128, NULL, 29, NULL );
-#endif
-
-    // ============ VÉRIFICATION FINALE ============
-    free_heap = xPortGetFreeHeapSize();
-    printf("Mémoire heap libre après création des tâches: %d bytes\n\r", (int)free_heap);
-
-    printf("=== DÉMARRAGE DU SYSTÈME ===\n\r");
+    printf("Heap libre apres creation des taches: %u bytes\n\r", (unsigned)xPortGetFreeHeapSize());
+    printf("=== DEMARRAGE DU SYSTEME ===\n\r");
     osKernelStart();
 
-    // Cette ligne ne devrait jamais être atteinte
-    printf("ERREUR: osKernelStart() a retourné!\n\r");
+    printf("ERREUR: osKernelStart() a retourne!\n\r");
     while (1) {}
 }
 
 //=========================================================================
-// Fonctions de transport micro-ROS (déclarées dans vos fichiers existants)
+// Fonctions de transport micro-ROS
 bool cubemx_transport_open(struct uxrCustomTransport * transport);
 bool cubemx_transport_close(struct uxrCustomTransport * transport);
 size_t cubemx_transport_write(struct uxrCustomTransport* transport, const uint8_t * buf, size_t len, uint8_t * err);
@@ -880,68 +686,77 @@ void microros_deallocate(void * pointer, void * state);
 void * microros_reallocate(void * pointer, size_t size, void * state);
 void * microros_zero_allocate(size_t number_of_elements, size_t size_of_element, void * state);
 
-// Callbacks ROS
+//=========================================================================
+// Callbacks ROS (exécutés dans microros_task)
+//=========================================================================
 void subscription_handle_mode(const void * msgin)
 {
     const std_msgs__msg__String * msg = (const std_msgs__msg__String *)msgin;
-    printf("*** MODE RECU: '%s' ***\n\r", msg->data.data);
+    if (msg->data.size == 0) return;
 
-    // Changement de mode direct
-    if(msg->data.data[0] == '0') {
-        currentMode = MODE_MANUEL;
-        command_received = 's'; // Reset commande
-        speed_received = 0;
-    } else if(msg->data.data[0] == '1') {
-        currentMode = MODE_ALEATOIRE;
-    } else if(msg->data.data[0] == '2') {
-        currentMode = MODE_SUIVI_CAMERA;
+    switch (msg->data.data[0]) {
+        case '0':
+            command_received = 's';
+            currentMode = MODE_MANUEL;
+            break;
+        case '1': currentMode = MODE_ALEATOIRE;    break;
+        case '2': currentMode = MODE_SUIVI_CAMERA; break;
+        default: return;
     }
-
-    printf("*** Mode changé vers: %d ***\n\r", currentMode);
+    printf("*** Mode -> %d ***\n\r", currentMode);
 }
 
 void subscription_handle_command(const void * msgin)
 {
     const std_msgs__msg__String * msg = (const std_msgs__msg__String *)msgin;
-    printf("*** COMMANDE RECUE: '%s' ***\n\r", msg->data.data);
-
-    // Parse la commande
     char cmd = process_command_data(msg->data.data);
     int spd = process_vitess_data(msg->data.data);
 
-    printf("*** DEBUG: cmd='%c' (ASCII=%d), spd=%d ***\n\r", cmd, (int)cmd, spd);
+    // Toute commande portant une valeur met à jour la consigne ("v500", "f500"...)
+    if (spd > 0 && cmd != 's') {
+        consigne_globale = (spd > CONSIGNE_MAX) ? CONSIGNE_MAX : spd;
+    }
 
-    // Si c'est une commande de vitesse pure (v + nombre), mettre à jour la consigne globale
-    if (cmd == '\0' && spd > 0) {
-        consigne_globale = spd;
-        printf("*** CONSIGNE GLOBALE MISE A JOUR: %d ***\n\r", consigne_globale);
-    }
-    // Sinon, traiter les commandes de mouvement seulement en mode manuel
-    else if (currentMode == MODE_MANUEL && cmd != '\0') {
+    if (cmd == 's') {
+        // Arrêt d'urgence : valable dans tous les modes, retour en mode manuel
+        command_received = 's';
+        currentMode = MODE_MANUEL;
+    } else if (cmd == 'c') {
+        curve_armed = 1;
+        printf("*** Courbe de vitesse armee : envoyer 'f' pour l'enregistrer ***\n\r");
+    } else if (cmd != '\0' && currentMode == MODE_MANUEL) {
         command_received = cmd;
-        speed_received = spd;
-        printf("*** MODE MANUEL - Commande: '%c', Vitesse: %d ***\n\r", command_received, speed_received);
-    }
-    else {
-        printf("*** COMMANDE IGNOREE - Mode: %d, cmd='%c', spd=%d ***\n\r", currentMode, cmd, spd);
     }
 }
 
 void subscription_camera_callback(const void * msgin)
 {
     const std_msgs__msg__String * msg = (const std_msgs__msg__String *)msgin;
-
-    // Parse les coordonnées caméra (utilise la fonction existante dans motorCommand.c)
-    get_xy(msg->data.data, values_xy);
-    printf("*** CAM XY: [%.1f, %.1f] ***\n\r", values_xy[0], values_xy[1]);
+    float xy[2];
+    get_xy(msg->data.data, xy);
+    taskENTER_CRITICAL();
+    values_xy[0] = xy[0];
+    values_xy[1] = xy[1];
+    taskEXIT_CRITICAL();
+    last_xy_tick = HAL_GetTick();
 }
 
+static void init_string_msg(std_msgs__msg__String* m)
+{
+    m->data.data = (char *) malloc(ARRAY_LEN * sizeof(char));
+    m->data.data[0] = '\0';
+    m->data.size = 0;
+    m->data.capacity = ARRAY_LEN;
+}
+
+//=========================================================================
+// TÂCHE micro-ROS : seule tâche qui appelle rcl_publish / l'executor
+//=========================================================================
 void microros_task(void *argument)
 {
     printf("=== DEMARRAGE MICRO-ROS ===\n\r");
 
-    rmw_uros_set_custom_transport( true, (void *) &huart1, cubemx_transport_open, cubemx_transport_close, cubemx_transport_write, cubemx_transport_read);
-    printf("1. Transport configuré\n\r");
+    rmw_uros_set_custom_transport(true, (void *) &huart1, cubemx_transport_open, cubemx_transport_close, cubemx_transport_write, cubemx_transport_read);
 
     rcl_allocator_t freeRTOS_allocator = rcutils_get_zero_initialized_allocator();
     freeRTOS_allocator.allocate = microros_allocate;
@@ -950,125 +765,105 @@ void microros_task(void *argument)
     freeRTOS_allocator.zero_allocate = microros_zero_allocate;
 
     if (!rcutils_set_default_allocator(&freeRTOS_allocator)) {
-        printf("ERREUR: Allocation mémoire\n\r");
-        return;
+        printf("ERREUR: Allocation memoire\n\r");
+        vTaskDelete(NULL);
     }
-    printf("2. Allocateur configuré\n\r");
 
-    // micro-ROS app
     rclc_support_t support;
-    rcl_allocator_t allocator;
-    allocator = rcl_get_default_allocator();
+    rcl_allocator_t allocator = rcl_get_default_allocator();
 
-    // create node
     rcl_node_t node;
     rcl_init_options_t init_options = rcl_get_zero_initialized_init_options();
     rcl_init_options_init(&init_options, allocator);
     rcl_init_options_set_domain_id(&init_options, ROS_DOMAIN_ID);
 
-    rclc_support_init_with_options(&support, 0, NULL, &init_options, &allocator);
-    rclc_node_init_default(&node, "STM32_Robot_Node","", &support);
-    printf("3. Node STM32_Robot_Node créé\n\r");
+    // L'agent doit tourner sur la RPI : on réessaie tant qu'il n'est pas joignable
+    while (rclc_support_init_with_options(&support, 0, NULL, &init_options, &allocator) != RCL_RET_OK) {
+        printf("micro-ROS: agent introuvable, nouvel essai...\n\r");
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+    rclc_node_init_default(&node, "STM32_Robot_Node", "", &support);
+    printf("Node STM32_Robot_Node cree (domain %d)\n\r", ROS_DOMAIN_ID);
 
-    // create publishers
-    rcl_publisher_t publisherSpeed;
-    std_msgs__msg__String sensor_speed_msg;
-    rclc_publisher_init_default(&publisherSpeed, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/sensor/motor_speed");
+    // Publishers
+    rcl_publisher_t publisherSpeed, publisherObstacle, publisherSensorData, publisherAnalysis;
+    std_msgs__msg__String sensor_speed_msg, sensor_obs_msg, sensor_data_msg, analysis_msg;
+    rclc_publisher_init_default(&publisherSpeed,      &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/sensor/motor_speed");
+    rclc_publisher_init_default(&publisherObstacle,   &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/sensor/receive_obstacle");
+    rclc_publisher_init_default(&publisherSensorData, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/diagnostic/sensor_data");
+    rclc_publisher_init_default(&publisherAnalysis,   &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/diagnostic/analysis");
 
-    rcl_publisher_t publisherObstacle;
-    std_msgs__msg__String sensor_obs_msg;
-    rclc_publisher_init_default(&publisherObstacle, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/sensor/receive_obstacle");
+    // Subscribers
+    rcl_subscription_t subscriberMode, subscriberMove, subscriberCamera;
+    std_msgs__msg__String str_msg1, str_msg2, str_msg3;
+    rclc_subscription_init_default(&subscriberMode,   &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/command/mode");
+    rclc_subscription_init_default(&subscriberMove,   &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/command/move");
+    rclc_subscription_init_default(&subscriberCamera, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String), "/camera/src_xy");
 
-    // ============= NOUVEAUX PUBLISHERS POUR LE DIAGNOSTIC =============
-    rcl_publisher_t publisherSensorData;
-    std_msgs__msg__String sensor_data_msg;
-    rclc_publisher_init_default(&publisherSensorData, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/diagnostic/sensor_data");
+    init_string_msg(&sensor_speed_msg);
+    init_string_msg(&sensor_obs_msg);
+    init_string_msg(&sensor_data_msg);
+    init_string_msg(&analysis_msg);
+    init_string_msg(&str_msg1);
+    init_string_msg(&str_msg2);
+    init_string_msg(&str_msg3);
 
-    rcl_publisher_t publisherAnalysis;
-    std_msgs__msg__String analysis_msg;
-    rclc_publisher_init_default(&publisherAnalysis, &node, ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/diagnostic/analysis");
-
-    // Assigner les pointeurs globaux pour que les autres tâches puissent les utiliser
-    g_publisherSensorData = &publisherSensorData;
-    g_publisherAnalysis = &publisherAnalysis;
-    g_sensor_data_msg = &sensor_data_msg;
-    g_analysis_msg = &analysis_msg;
-    // ===================================================================
-
-    printf("4. Publishers créés (avec diagnostic)\n\r");
-
-    // create subscribers
-    rcl_subscription_t subscriberMode;
-    std_msgs__msg__String str_msg1;
-    rclc_subscription_init_default(&subscriberMode,&node,ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/command/mode");
-
-    rcl_subscription_t subscriberMove;
-    std_msgs__msg__String str_msg2;
-    rclc_subscription_init_default(&subscriberMove,&node,ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/command/move");
-
-    rcl_subscription_t subscriberCamera;
-    std_msgs__msg__String str_msg3;
-    rclc_subscription_init_default(&subscriberCamera,&node,ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, String),"/camera/src_xy");
-    printf("5. Subscribers créés\n\r");
-
-    // Add subscription to the executor
     rclc_executor_t executor;
     rclc_executor_init(&executor, &support.context, 3, &allocator);
-    rclc_executor_add_subscription(&executor, &subscriberMode, &str_msg1, &subscription_handle_mode, ON_NEW_DATA);
-    rclc_executor_add_subscription(&executor, &subscriberMove, &str_msg2, &subscription_handle_command, ON_NEW_DATA);
-    rclc_executor_add_subscription(&executor, &subscriberCamera, &str_msg3, &subscription_camera_callback, ON_NEW_DATA);
-    printf("6. Executor configuré\n\r");
+    rclc_executor_add_subscription(&executor, &subscriberMode,   &str_msg1, &subscription_handle_mode,      ON_NEW_DATA);
+    rclc_executor_add_subscription(&executor, &subscriberMove,   &str_msg2, &subscription_handle_command,   ON_NEW_DATA);
+    rclc_executor_add_subscription(&executor, &subscriberCamera, &str_msg3, &subscription_camera_callback,  ON_NEW_DATA);
 
-    // Allocation mémoire messages
-    sensor_speed_msg.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    sensor_speed_msg.data.size = 0;
-    sensor_speed_msg.data.capacity = ARRAY_LEN;
+    printf("=== MICRO-ROS PRET ===\n\r");
 
-    sensor_obs_msg.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    sensor_obs_msg.data.size = 0;
-    sensor_obs_msg.data.capacity = ARRAY_LEN;
-
-    str_msg1.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    str_msg1.data.size = 0;
-    str_msg1.data.capacity = ARRAY_LEN;
-
-    str_msg2.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    str_msg2.data.size = 0;
-    str_msg2.data.capacity = ARRAY_LEN;
-
-    str_msg3.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    str_msg3.data.size = 0;
-    str_msg3.data.capacity = ARRAY_LEN;
-
-    // ============= ALLOCATION MÉMOIRE POUR LES NOUVEAUX MESSAGES =============
-    sensor_data_msg.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    sensor_data_msg.data.size = 0;
-    sensor_data_msg.data.capacity = ARRAY_LEN;
-
-    analysis_msg.data.data = (char * ) malloc(ARRAY_LEN * sizeof(char));
-    analysis_msg.data.size = 0;
-    analysis_msg.data.capacity = ARRAY_LEN;
-    // ==========================================================================
-
-    printf("=== MICRO-ROS PRET - Boucle principale (avec diagnostic) ===\n\r");
-
-    for(;;)
+    uint32_t last_pub = 0;
+    for (;;)
     {
-        // Publication des données du robot - NOUVELLE VERSION AVEC UNE SEULE VITESSE
-        sprintf(sensor_speed_msg.data.data, "speed=#%d,consigne=#%d", (int32_t)vitesse_mesuree, (int32_t)consigne_globale);
-        sensor_speed_msg.data.size = strlen(sensor_speed_msg.data.data);
+        uint32_t now = HAL_GetTick();
 
-        sprintf(sensor_obs_msg.data.data, "front_obstacle=#%d,rear_obstacle=#%d",
-                (int32_t)obstacle_detected_avant, (int32_t)obstacle_detected_arriere);
-        sensor_obs_msg.data.size = strlen(sensor_obs_msg.data.data);
+        // Vitesse + obstacles à 10 Hz (suffisant pour l'IHM, ne sature pas l'UART)
+        if (now - last_pub >= 100) {
+            last_pub = now;
 
-        // Publish sensor data
-        rcl_publish(&publisherSpeed, &sensor_speed_msg, NULL);
-        rcl_publish(&publisherObstacle, &sensor_obs_msg, NULL);
+            snprintf(sensor_speed_msg.data.data, ARRAY_LEN, "speed=#%d,consigne=#%d",
+                     (int)vitesse_mesuree, (int)consigne_globale);
+            sensor_speed_msg.data.size = strlen(sensor_speed_msg.data.data);
+            rcl_publish(&publisherSpeed, &sensor_speed_msg, NULL);
 
-        // Traitement des messages entrants
+            snprintf(sensor_obs_msg.data.data, ARRAY_LEN, "front_obstacle=#%d,rear_obstacle=#%d",
+                     (int)obstacle_detected_avant, (int)obstacle_detected_arriere);
+            sensor_obs_msg.data.size = strlen(sensor_obs_msg.data.data);
+            rcl_publish(&publisherObstacle, &sensor_obs_msg, NULL);
+        }
+
+        // Messages préparés par collector / analyzer
+        int send_data = 0, send_analysis = 0;
+        xSemaphoreTake(xPubMutex, portMAX_DELAY);
+        if (pub_sensor_data_pending) {
+            strncpy(sensor_data_msg.data.data, pub_sensor_data_buf, ARRAY_LEN);
+            pub_sensor_data_pending = 0;
+            send_data = 1;
+        }
+        if (pub_analysis_pending) {
+            strncpy(analysis_msg.data.data, pub_analysis_buf, ARRAY_LEN);
+            pub_analysis_pending = 0;
+            send_analysis = 1;
+        }
+        xSemaphoreGive(xPubMutex);
+
+        if (send_data) {
+            sensor_data_msg.data.data[ARRAY_LEN - 1] = '\0';
+            sensor_data_msg.data.size = strlen(sensor_data_msg.data.data);
+            rcl_publish(&publisherSensorData, &sensor_data_msg, NULL);
+        }
+        if (send_analysis) {
+            analysis_msg.data.data[ARRAY_LEN - 1] = '\0';
+            analysis_msg.data.size = strlen(analysis_msg.data.data);
+            rcl_publish(&publisherAnalysis, &analysis_msg, NULL);
+        }
+
         rclc_executor_spin_some(&executor, RCL_MS_TO_NS(10));
-        osDelay(10);
+        osDelay(5);
     }
 }
 
@@ -1091,9 +886,5 @@ void Error_Handler(void)
 #ifdef USE_FULL_ASSERT
 void assert_failed(uint8_t *file, uint32_t line)
 {
-    /* USER CODE BEGIN 6 */
-    /* User can add his own implementation to report the file name and line number,
-       ex: printf("Wrong parameters value: file %s on line %d\r\n", file, line) */
-    /* USER CODE END 6 */
 }
 #endif /* USE_FULL_ASSERT */
