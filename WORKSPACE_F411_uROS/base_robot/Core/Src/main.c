@@ -225,11 +225,13 @@ static int pi_step(int consigne, int mesure, float kp, float ki, float* ui)
     float up = kp * err;
     float ui_new = *ui + kp * ki * err;
     float duty = DUTY_STOP + up + ui_new;
-    int duty_sat = clamp_duty(duty);
-    if ((float)duty_sat == duty) {
-        *ui = ui_new;   // on n'intègre que si la commande n'est pas saturée
+    // On n'intègre que si la commande n'est pas saturée.
+    // La comparaison se fait sur le float : clamp_duty() tronque en int,
+    // donc (float)clamp_duty(duty) == duty était presque toujours faux et bloquait l'intégrateur.
+    if (duty <= DUTY_STOP + DUTY_SPAN && duty >= DUTY_STOP - DUTY_SPAN) {
+        *ui = ui_new;
     }
-    return duty_sat;
+    return clamp_duty(duty);
 }
 
 //========================================================================
@@ -258,8 +260,9 @@ static void robot_control_task(void *pvParameters)
 
         // --- Acquisition ---
         // quadEncoder_GetSpeedX() doit être appelée exactement une fois par période : seule cette tâche l'appelle.
-        speedL = quadEncoder_GetSpeedL();
-        speedR = quadEncoder_GetSpeedR();
+        // Sur ce robot, les codeurs sont croisés : la fonction "R" mesure la roue gauche et inversement
+        speedL = quadEncoder_GetSpeedR();
+        speedR = quadEncoder_GetSpeedL();
         vitesse_L = speedL;
         vitesse_R = speedR;
         vitesse_mesuree = (speedL + speedR) / 2;
