@@ -1,4 +1,4 @@
-# Robot Mobile ROS2 — Robot n°10
+# Robot Mobile ROS2 
 
 Robot STM32 (FreeRTOS + micro-ROS) piloté depuis une IHM PyQt5 sur PC, avec suivi de couleur par caméra sur Raspberry Pi 4.
 Tous les échanges PC ↔ RPI ↔ STM32 passent par ROS2 (`ROS_DOMAIN_ID=10`).
